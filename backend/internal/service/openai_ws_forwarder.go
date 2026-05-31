@@ -2594,8 +2594,19 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			}
 			normalized = next
 		}
+		imageGenerationAllowed := GroupAllowsImageGeneration(apiKeyGroup(getAPIKeyFromContext(c)))
+		imagePolicyResult, imagePolicyErr := sanitizeDisabledOpenAIImageGenerationToolsBytes(openAIResponsesEndpoint, originalModel, normalized, imageGenerationAllowed)
+		if imagePolicyErr != nil {
+			return openAIWSClientPayload{}, NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "invalid websocket request payload", imagePolicyErr)
+		}
+		if imagePolicyResult.Blocked {
+			return openAIWSClientPayload{}, NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, imagePolicyResult.Message, openAIImageGenerationPolicyError(imagePolicyResult.Message))
+		}
+		if imagePolicyResult.Changed {
+			normalized = imagePolicyResult.Body
+		}
 		imageIntent := IsImageGenerationIntent(openAIResponsesEndpoint, originalModel, normalized)
-		if imageIntent && !GroupAllowsImageGeneration(apiKeyGroup(getAPIKeyFromContext(c))) {
+		if imageIntent && !imageGenerationAllowed {
 			return openAIWSClientPayload{}, NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, ImageGenerationPermissionMessage(), nil)
 		}
 		imageBillingModel := ""

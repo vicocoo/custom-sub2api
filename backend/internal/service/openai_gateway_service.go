@@ -2385,16 +2385,6 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		imageGenerationAllowed = GroupAllowsImageGeneration(apiKey.Group)
 	}
 	codexImageGenerationBridgeEnabled := isCodexCLI && imageGenerationAllowed && s.isCodexImageGenerationBridgeEnabled(ctx, account, apiKey)
-	if IsImageGenerationIntentMap(openAIResponsesEndpoint, reqModel, reqBody) && !imageGenerationAllowed {
-		MarkOpsClientBusinessLimited(c, OpsClientBusinessLimitedReasonLocalFeatureGate)
-		c.JSON(http.StatusForbidden, gin.H{
-			"error": gin.H{
-				"type":    "permission_error",
-				"message": ImageGenerationPermissionMessage(),
-			},
-		})
-		return nil, errors.New("image generation disabled for group")
-	}
 
 	// Track if body needs re-serialization
 	bodyModified := false
@@ -2445,6 +2435,33 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	}
 	disablePatch := func() {
 		patchDisabled = true
+	}
+
+	imagePolicyResult := sanitizeDisabledOpenAIImageGenerationToolsMap(openAIResponsesEndpoint, reqModel, reqBody, imageGenerationAllowed)
+	if imagePolicyResult.Blocked {
+		MarkOpsClientBusinessLimited(c, OpsClientBusinessLimitedReasonLocalFeatureGate)
+		c.JSON(http.StatusForbidden, gin.H{
+			"error": gin.H{
+				"type":    "permission_error",
+				"message": imagePolicyResult.Message,
+			},
+		})
+		return nil, openAIImageGenerationPolicyError(imagePolicyResult.Message)
+	}
+	if imagePolicyResult.Changed {
+		bodyModified = true
+		disablePatch()
+		logger.LegacyPrintf("service.openai_gateway", "[OpenAI] Removed passive /responses image_generation tool for disabled group")
+	}
+	if IsImageGenerationIntentMap(openAIResponsesEndpoint, reqModel, reqBody) && !imageGenerationAllowed {
+		MarkOpsClientBusinessLimited(c, OpsClientBusinessLimitedReasonLocalFeatureGate)
+		c.JSON(http.StatusForbidden, gin.H{
+			"error": gin.H{
+				"type":    "permission_error",
+				"message": ImageGenerationPermissionMessage(),
+			},
+		})
+		return nil, errors.New("image generation disabled for group")
 	}
 
 	// 非透传模式下，instructions 为空时注入默认指令。
@@ -3201,6 +3218,27 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 		body = sanitizedBody
 	}
 
+	apiKey := getAPIKeyFromContext(c)
+	imageGenerationAllowed := GroupAllowsImageGeneration(apiKeyGroup(apiKey))
+	imagePolicyResult, imagePolicyErr := sanitizeDisabledOpenAIImageGenerationToolsBytes(openAIResponsesEndpoint, reqModel, body, imageGenerationAllowed)
+	if imagePolicyErr != nil {
+		return nil, imagePolicyErr
+	}
+	if imagePolicyResult.Blocked {
+		MarkOpsClientBusinessLimited(c, OpsClientBusinessLimitedReasonLocalFeatureGate)
+		c.JSON(http.StatusForbidden, gin.H{
+			"error": gin.H{
+				"type":    "permission_error",
+				"message": imagePolicyResult.Message,
+			},
+		})
+		return nil, openAIImageGenerationPolicyError(imagePolicyResult.Message)
+	}
+	if imagePolicyResult.Changed {
+		body = imagePolicyResult.Body
+		logger.LegacyPrintf("service.openai_gateway", "[OpenAI 自动透传] Removed passive /responses image_generation tool for disabled group")
+	}
+
 	// Apply OpenAI fast policy to the passthrough body (filter/block by service_tier).
 	// 统一使用 upstream 视角的 model：透传路径下 body 已经过 compact 映射 +
 	// OAuth normalize，body 中的 model 字段即上游真正会看到的 slug。
@@ -3221,7 +3259,6 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 	}
 	body = updatedBody
 
-	apiKey := getAPIKeyFromContext(c)
 	if IsImageGenerationIntent(openAIResponsesEndpoint, reqModel, body) && !GroupAllowsImageGeneration(apiKeyGroup(apiKey)) {
 		MarkOpsClientBusinessLimited(c, OpsClientBusinessLimitedReasonLocalFeatureGate)
 		c.JSON(http.StatusForbidden, gin.H{
@@ -6659,10 +6696,10 @@ func newOpenAIFastPolicyWSEventID() string {
 	return "evt_" + strings.ReplaceAll(id.String(), "-", "")
 }
 
-// buildOpenAIFastPolicyBlockedWSEvent renders an OpenAI Realtime/Responses
-// style "error" event payload for a request blocked by the OpenAI fast
-// policy. The shape mirrors Realtime error events as observed in upstream
-// traces and per the spec's server "error" event:
+// buildOpenAIWSPolicyBlockedEvent renders an OpenAI Realtime/Responses
+// style "error" event payload for a request blocked by a local policy.
+// The shape mirrors Realtime error events as observed in upstream traces
+// and per the spec's server "error" event:
 //
 //	{
 //	  "event_id": "evt_<random>",
@@ -6677,9 +6714,10 @@ func newOpenAIFastPolicyWSEventID() string {
 // event_id lets clients correlate the rejection in their logs; "code" gives
 // programmatic clients a stable identifier (HTTP-side equivalent is the
 // 403 permission_error JSON body).
-func buildOpenAIFastPolicyBlockedWSEvent(err *OpenAIFastBlockedError) []byte {
-	if err == nil {
-		return nil
+func buildOpenAIWSPolicyBlockedEvent(message string) []byte {
+	message = strings.TrimSpace(message)
+	if message == "" {
+		message = "request blocked by local policy"
 	}
 	eventID := newOpenAIFastPolicyWSEventID()
 	payload, mErr := json.Marshal(map[string]any{
@@ -6688,15 +6726,22 @@ func buildOpenAIFastPolicyBlockedWSEvent(err *OpenAIFastBlockedError) []byte {
 		"error": map[string]any{
 			"type":    "invalid_request_error",
 			"code":    "policy_violation",
-			"message": err.Message,
+			"message": message,
 		},
 	})
 	if mErr != nil {
 		// Fallback to a minimal hand-rolled payload; Marshal of the literal
 		// shape above should never fail in practice.
-		return []byte(`{"event_id":"` + eventID + `","type":"error","error":{"type":"invalid_request_error","code":"policy_violation","message":"openai fast policy blocked this request"}}`)
+		return []byte(`{"event_id":"` + eventID + `","type":"error","error":{"type":"invalid_request_error","code":"policy_violation","message":"request blocked by local policy"}}`)
 	}
 	return payload
+}
+
+func buildOpenAIFastPolicyBlockedWSEvent(err *OpenAIFastBlockedError) []byte {
+	if err == nil {
+		return nil
+	}
+	return buildOpenAIWSPolicyBlockedEvent(err.Message)
 }
 
 func sanitizeEmptyBase64InputImagesInOpenAIBody(body []byte) ([]byte, bool, error) {

@@ -274,6 +274,24 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 	if hooks != nil {
 		initialRequestModel = hooks.InitialRequestModel
 	}
+	imageGenerationAllowed := GroupAllowsImageGeneration(apiKeyGroup(getAPIKeyFromContext(c)))
+	imagePolicyResult, imagePolicyErr := sanitizeDisabledOpenAIImageGenerationToolsBytes(openAIResponsesEndpoint, capturedSessionModel, firstClientMessage, imageGenerationAllowed)
+	if imagePolicyErr != nil {
+		return fmt.Errorf("sanitize image generation tools on first ws frame: %w", imagePolicyErr)
+	}
+	if imagePolicyResult.Blocked {
+		MarkOpsClientBusinessLimited(c, OpsClientBusinessLimitedReasonLocalFeatureGate)
+		eventBytes := buildOpenAIWSPolicyBlockedEvent(imagePolicyResult.Message)
+		if eventBytes != nil {
+			writeCtx, cancelWrite := context.WithTimeout(ctx, s.openAIWSWriteTimeout())
+			_ = clientConn.Write(writeCtx, coderws.MessageText, eventBytes)
+			cancelWrite()
+		}
+		return NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, imagePolicyResult.Message, openAIImageGenerationPolicyError(imagePolicyResult.Message))
+	}
+	if imagePolicyResult.Changed {
+		firstClientMessage = imagePolicyResult.Body
+	}
 	usageMeta := newOpenAIWSPassthroughUsageMeta(initialRequestModel, firstClientMessage)
 	updatedFirst, blocked, policyErr := s.applyOpenAIFastPolicyToWSResponseCreate(ctx, account, capturedSessionModel, firstClientMessage)
 	if policyErr != nil {
@@ -401,7 +419,24 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 			if msgType != coderws.MessageText {
 				return payload, nil, nil
 			}
-			if strings.TrimSpace(gjson.GetBytes(payload, "type").String()) == "response.create" && hooks != nil && hooks.BeforeRequest != nil {
+			frameType := strings.TrimSpace(gjson.GetBytes(payload, "type").String())
+			if frameType == "response.create" {
+				model := openAIWSPassthroughPolicyModelForFrame(account, payload)
+				if model == "" {
+					model = capturedSessionModel
+				}
+				imagePolicyResult, imagePolicyErr := sanitizeDisabledOpenAIImageGenerationToolsBytes(openAIResponsesEndpoint, model, payload, imageGenerationAllowed)
+				if imagePolicyErr != nil {
+					return payload, nil, imagePolicyErr
+				}
+				if imagePolicyResult.Blocked {
+					return payload, &OpenAIFastBlockedError{Message: imagePolicyResult.Message}, nil
+				}
+				if imagePolicyResult.Changed {
+					payload = imagePolicyResult.Body
+				}
+			}
+			if frameType == "response.create" && hooks != nil && hooks.BeforeRequest != nil {
 				turnNo := int(completedTurns.Load()) + 1
 				if turnNo < 2 {
 					turnNo = 2
@@ -461,7 +496,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 			// See note above on Conn.Write being synchronous w.r.t. flush;
 			// no explicit flush is required to ensure the error event lands
 			// before the close frame.
-			eventBytes := buildOpenAIFastPolicyBlockedWSEvent(blocked)
+			eventBytes := buildOpenAIWSPolicyBlockedEvent(blocked.Message)
 			if eventBytes == nil {
 				return
 			}
