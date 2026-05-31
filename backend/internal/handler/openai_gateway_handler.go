@@ -218,13 +218,27 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	setOpsRequestContext(c, reqModel, reqStream)
 	setOpsEndpointContext(c, "", int16(service.RequestTypeFromLegacy(reqStream, false)))
 
+	imageGenerationAllowed := service.GroupAllowsImageGeneration(apiKey.Group)
+	imagePolicyResult, imagePolicyErr := service.SanitizeDisabledOpenAIImageGenerationToolsBytes("/v1/responses", reqModel, body, imageGenerationAllowed)
+	if imagePolicyErr != nil {
+		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "Failed to parse request body")
+		return
+	}
+	if imagePolicyResult.Blocked {
+		h.errorResponse(c, http.StatusForbidden, "permission_error", imagePolicyResult.Message)
+		return
+	}
+	if imagePolicyResult.Changed {
+		body = imagePolicyResult.Body
+	}
+
 	if decision := h.checkContentModeration(c, reqLog, apiKey, subject, service.ContentModerationProtocolOpenAIResponses, reqModel, body); decision != nil && decision.Blocked {
 		h.errorResponse(c, contentModerationStatus(decision), contentModerationErrorCode(decision), decision.Message)
 		return
 	}
 
 	imageIntent := service.IsImageGenerationIntent("/v1/responses", reqModel, body)
-	if imageIntent && !service.GroupAllowsImageGeneration(apiKey.Group) {
+	if imageIntent && !imageGenerationAllowed {
 		h.errorResponse(c, http.StatusForbidden, "permission_error", service.ImageGenerationPermissionMessage())
 		return
 	}
@@ -1221,13 +1235,27 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 	setOpsRequestContext(c, reqModel, true)
 	setOpsEndpointContext(c, "", int16(service.RequestTypeWSV2))
 
+	imageGenerationAllowed := service.GroupAllowsImageGeneration(apiKey.Group)
+	imagePolicyResult, imagePolicyErr := service.SanitizeDisabledOpenAIImageGenerationToolsBytes("/v1/responses", reqModel, firstMessage, imageGenerationAllowed)
+	if imagePolicyErr != nil {
+		closeOpenAIClientWS(wsConn, coderws.StatusPolicyViolation, "invalid websocket request payload")
+		return
+	}
+	if imagePolicyResult.Blocked {
+		closeOpenAIClientWS(wsConn, coderws.StatusPolicyViolation, imagePolicyResult.Message)
+		return
+	}
+	if imagePolicyResult.Changed {
+		firstMessage = imagePolicyResult.Body
+	}
+
 	if decision := h.checkContentModeration(c, reqLog, apiKey, subject, service.ContentModerationProtocolOpenAIResponses, reqModel, firstMessage); decision != nil && decision.Blocked {
 		writeContentModerationWSError(ctx, wsConn, decision)
 		closeOpenAIClientWS(wsConn, coderws.StatusPolicyViolation, decision.Message)
 		return
 	}
 
-	if service.IsImageGenerationIntent("/v1/responses", reqModel, firstMessage) && !service.GroupAllowsImageGeneration(apiKey.Group) {
+	if service.IsImageGenerationIntent("/v1/responses", reqModel, firstMessage) && !imageGenerationAllowed {
 		closeOpenAIClientWS(wsConn, coderws.StatusPolicyViolation, service.ImageGenerationPermissionMessage())
 		return
 	}

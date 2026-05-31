@@ -101,6 +101,7 @@ type OpenAIImageGenerationPolicyResult struct {
 
 1. HTTP `/v1/responses` handler 早期权限判断前
    - 目的：避免普通 HTTP 请求在账号调度前被误判为生图。
+   - 必须覆盖 `openai_gateway_handler.go` 中进入 `OpenAIGatewayService.Forward()` 之前的 `IsImageGenerationIntent` 判断；否则 service 层 sanitizer 还没有机会删除被动 `tools`，请求就会先被 403。
 
 2. `OpenAIGatewayService.Forward()` 进入自动透传分支前，或 `forwardOpenAIPassthrough()` 内部早期
    - 目的：覆盖开启“自动透传（仅替换认证）”的 OpenAI 账号。
@@ -176,7 +177,7 @@ OpenAI fast policy 当前基于 `service_tier`、账号 scope、模型白名单/
 为了便于后续跟上游同步，建议控制改动形态：
 
 - 新增独立策略文件承载核心逻辑。
-- 现有文件只增加少量调用点。
+- 现有文件只增加少量调用点；handler 包通过 service 层导出的薄包装调用同一策略，避免复制 JSON 判断逻辑。
 - 不改动 `IsImageGenerationIntent` 的现有判断语义。
 - 不侵入 OpenAI 协议转换、自动透传构造、WS relay 主流程。
 - 测试集中在新增策略 helper 和少量入口集成测试。

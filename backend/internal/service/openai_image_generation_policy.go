@@ -16,6 +16,12 @@ type openAIImageGenerationSanitizeResult struct {
 	Reason  string
 }
 
+type OpenAIImageGenerationSanitizeResult = openAIImageGenerationSanitizeResult
+
+func SanitizeDisabledOpenAIImageGenerationToolsBytes(endpoint string, requestedModel string, body []byte, allowImageGeneration bool) (OpenAIImageGenerationSanitizeResult, error) {
+	return sanitizeDisabledOpenAIImageGenerationToolsBytes(endpoint, requestedModel, body, allowImageGeneration)
+}
+
 func sanitizeDisabledOpenAIImageGenerationToolsBytes(endpoint string, requestedModel string, body []byte, allowImageGeneration bool) (openAIImageGenerationSanitizeResult, error) {
 	result := openAIImageGenerationSanitizeResult{Body: body}
 	if allowImageGeneration || !isOpenAIResponsesSanitizerEndpoint(endpoint) || len(body) == 0 {
